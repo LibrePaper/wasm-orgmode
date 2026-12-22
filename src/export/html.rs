@@ -52,6 +52,8 @@ impl<S: AsRef<str>> fmt::Display for HtmlEscape<S> {
 #[derive(Default)]
 pub struct HtmlExport {
     output: String,
+    pub(crate) runs: Option<Vec<[u32; 4]>>,
+    pub(crate) source_base: usize,
 
     ///TODO: track footnotes and citations within the export struct and
     /// construct them after the document is fully parsed?
@@ -73,6 +75,15 @@ enum TableRow {
 impl HtmlExport {
     pub fn push_str(&mut self, s: impl AsRef<str>) {
         self.output += s.as_ref();
+    }
+
+    pub(crate) fn record(&mut self, start: usize, from: usize, to: usize) {
+        if let Some(runs) = &mut self.runs {
+            if self.output.len() > start {
+                runs.push([start as u32, self.output.len() as u32,
+                    (self.source_base + from) as u32, (self.source_base + to) as u32]);
+            }
+        }
     }
 
     pub fn finish(self) -> String {
@@ -391,7 +402,11 @@ impl Traverser for HtmlExport {
             Event::Leave(Container::Link(_)) => self.output += "</a>",
 
             Event::Text(text) => {
-                let _ = write!(&mut self.output, "{}", HtmlEscape(text));
+                let start = self.len();
+                let _ = write!(&mut self.output, "{}", HtmlEscape(&text));
+                if self.runs.is_some() {
+                    self.record(start, text.start().into(), text.end().into());
+                }
             }
 
             Event::FnLabel(_) => {}

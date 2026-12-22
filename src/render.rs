@@ -125,13 +125,41 @@ pub fn render_with(source: &str, title: &str, assets: Resolve) -> String {
     page::page(title, "", &body)
 }
 
+/// Standalone HTML plus text emissions in final page order. Each record is
+/// [html_start, html_end, source_start, source_end], half-open UTF-8 byte
+/// ranges. An HTML range includes any entities written by the exporter.
+pub fn render_with_provenance(source: &str, title: &str, assets: Resolve) -> (String, Vec<[u32; 4]>) {
+    let mut render = Render::default();
+    render.html.runs = Some(Vec::new());
+    Org::parse(source).traverse(&mut render);
+    let mut runs = render.html.runs.take().unwrap();
+    let body = rewrite_mapped(&render.html.finish(), assets, &mut runs);
+    let html = page::page(title, "", &body);
+    // The pinned template writes the body immediately before its closing tags.
+    // If that contract changes, never guess a position from repeated text.
+    let Some(prefix) = html.strip_suffix("</body>\n</html>\n").and_then(|s| s.strip_suffix(body.as_str())) else {
+        return (html, Vec::new());
+    };
+    for run in &mut runs {
+        run[0] += prefix.len() as u32;
+        run[1] += prefix.len() as u32;
+    }
+    (html, runs)
+}
+
 /// Points every relative `src` at what the host says is there, and leaves
 /// everything else alone: an absolute URL is the author's own and a data URL
 /// is already the bytes. A path the host has nothing for is left as written,
 /// so a figure that has not arrived yet is a broken image rather than a
 /// rewritten one pointing nowhere.
 pub fn rewrite_images(html: &str, assets: Resolve) -> String {
+    rewrite_mapped(html, assets, &mut Vec::new())
+}
+
+fn rewrite_mapped(html: &str, assets: Resolve, runs: &mut Vec<[u32; 4]>) -> String {
     let mut out = String::with_capacity(html.len());
+    let mut pending = runs.as_mut_slice();
+    let mut shift = 0i64;
     let mut rest = html;
     while let Some(at) = rest.find("src=\"") {
         let (before, after) = rest.split_at(at + 5);
@@ -167,11 +195,32 @@ pub fn rewrite_images(html: &str, assets: Resolve) -> String {
             percent_decode_path(path_only)
         };
         match (external, assets(&lookup)) {
-            (false, Some(url)) => out.push_str(&crate::page::escape(&url)),
+            (false, Some(url)) => {
+                let start = html.len() - after.len();
+                // Emissions are sorted. Advance once through unchanged regions,
+                // dropping a token if a replacement touched its bytes.
+                let count = pending.partition_point(|r| (r[0] as usize) < start + path.len());
+                for run in &mut pending[..count] {
+                    if run[1] as usize > start {
+                        run[1] = 0;
+                    } else {
+                        run[0] = (run[0] as i64 + shift) as u32;
+                        run[1] = (run[1] as i64 + shift) as u32;
+                    }
+                }
+                pending = &mut pending[count..];
+                out.push_str(&crate::page::escape(&url));
+                shift = out.len() as i64 - (start + path.len()) as i64;
+            }
             _ => out.push_str(path),
         }
         rest = tail;
     }
+    for run in pending {
+        run[0] = (run[0] as i64 + shift) as u32;
+        run[1] = (run[1] as i64 + shift) as u32;
+    }
+    runs.retain(|r| r[1] != 0);
     out.push_str(rest);
     out
 }
@@ -237,11 +286,17 @@ struct Render {
     /// How many footnote numbers have been handed out.
     count: usize,
     /// Bodies of `[fn:LABEL] text` definitions, by label.
-    definitions: Vec<(String, String)>,
+    definitions: Vec<(String, Fragment)>,
     /// Bodies of inline footnotes, by number.
-    bodies: Vec<(usize, String)>,
+    bodies: Vec<(usize, Fragment)>,
     /// Footnote bodies being rendered, innermost last.
     captures: Vec<Capture>,
+}
+
+#[derive(Clone, Default)]
+struct Fragment {
+    text: String,
+    runs: Vec<[u32; 4]>,
 }
 
 /// Where the body captured for a footnote element goes when the element ends.
@@ -334,7 +389,7 @@ fn has_text(reference: &SyntaxNode) -> bool {
 struct Figure {
     /// The link's path, with a leading `file:` taken off.
     path: String,
-    caption: Option<String>,
+    caption: Option<(String, usize)>,
     name: Option<String>,
     alt: Option<String>,
     /// The width, as a CSS length.
@@ -353,6 +408,15 @@ impl Figure {
             || self.width.is_some()
             || self.height.is_some()
     }
+}
+
+// A caption is parsed as its own inline document. Its token offsets are
+// relative to the trimmed keyword value, immediately following the colon.
+fn keyword_text(keyword: &AffiliatedKeyword) -> Option<(String, usize)> {
+    let raw = keyword.value()?;
+    let colon = keyword.syntax().children_with_tokens().find(|n| n.kind() == SyntaxKind::COLON)?;
+    let offset = usize::from(colon.text_range().end()) + raw.len() - raw.trim_start().len();
+    Some((raw.trim().to_string(), offset))
 }
 
 /// The figure a paragraph is, if it is one. Apart from its affiliated keywords
@@ -390,9 +454,8 @@ fn figure_of(paragraph: &Paragraph) -> Option<Figure> {
         keywords
             .iter()
             .find(|k| k.key().eq_ignore_ascii_case(key))
-            .and_then(|k| k.value())
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
+            .and_then(keyword_text)
+            .filter(|(value, _)| !value.is_empty())
     };
     let attr = |backend: &str, key: &str| {
         keywords
@@ -409,7 +472,7 @@ fn figure_of(paragraph: &Paragraph) -> Option<Figure> {
     Some(Figure {
         path: path.trim_start_matches("file:").to_string(),
         caption: keyword("CAPTION"),
-        name: keyword("NAME"),
+        name: keyword("NAME").map(|(value, _)| value),
         alt: attr("ATTR_HTML", "alt"),
         width: size("ATTR_HTML", "width")
             .or_else(|| size("ATTR_ORG", "width"))
@@ -568,7 +631,21 @@ impl Render {
         let Some(capture) = self.captures.pop() else {
             return;
         };
-        let body = self.html.split_off(capture.mark).trim().to_string();
+        let raw = self.html.split_off(capture.mark);
+        let text = raw.trim().to_string();
+        let mut body = Fragment { text, ..Fragment::default() };
+        if let Some(runs) = &mut self.html.runs {
+            let first = runs.partition_point(|r| (r[0] as usize) < capture.mark);
+            let start = (capture.mark + raw.len() - raw.trim_start().len()) as u32;
+            let end = start + body.text.len() as u32;
+            for [a, b, from, to] in runs.drain(first..) {
+                // Trimming only removes literal whitespace, never an entity.
+                if a < end && b > start && start < end {
+                    body.runs.push([a.max(start) - start, b.min(end) - start,
+                        from + start.saturating_sub(a), to - b.saturating_sub(end)]);
+                }
+            }
+        }
         match capture.target {
             Target::Label(label) => self.definitions.push((label, body)),
             Target::Number(n) => self.bodies.push((n, body)),
@@ -578,7 +655,7 @@ impl Render {
 
     /// The body shown for footnote `n` in the notes: its inline text, else the
     /// definition of its label, else nothing.
-    fn body_of(&self, n: usize) -> String {
+    fn body_of(&self, n: usize) -> Fragment {
         if let Some((_, body)) = self.bodies.iter().find(|(k, _)| *k == n) {
             return body.clone();
         }
@@ -599,9 +676,13 @@ impl Render {
         self.html.push_str("<section class=\"footnotes\"><ol>");
         for n in 1..=self.count {
             let body = self.body_of(n);
-            self.html.push_str(format!(
-                "<li id=\"fn-{n}\">{body} <a href=\"#fnref-{n}\" class=\"footnote-back\">↩</a></li>"
-            ));
+            self.html.push_str(format!("<li id=\"fn-{n}\">"));
+            let offset = self.html.len() as u32;
+            if let Some(runs) = &mut self.html.runs {
+                runs.extend(body.runs.into_iter().map(|[a, b, from, to]| [a + offset, b + offset, from, to]));
+            }
+            self.html.push_str(body.text);
+            self.html.push_str(format!(" <a href=\"#fnref-{n}\" class=\"footnote-back\">↩</a></li>"));
         }
         self.html.push_str("</ol></section>");
     }
@@ -652,7 +733,11 @@ impl Render {
                 for (j, child) in children.into_iter().skip(skip).enumerate() {
                     match child.as_token() {
                         Some(token) if j == 0 && token.text().starts_with(char::is_whitespace) => {
-                            self.html.push_str(page::escape(token.text().trim_start()));
+                            let start = self.html.len();
+                            let text = token.text().trim_start();
+                            self.html.push_str(page::escape(text));
+                            let end = usize::from(token.text_range().end());
+                            self.html.record(start, end - text.len(), end);
                         }
                         _ => self.element(child, ctx),
                     }
@@ -670,7 +755,8 @@ impl Render {
     /// A caption's text as inline Org, rendered through this traverser so that
     /// math and markup in it come out as they do in the body. Text that does
     /// not parse as a paragraph is written escaped.
-    fn inline_org(&mut self, text: &str, ctx: &mut TraversalContext) {
+    fn inline_org(&mut self, text: &str, offset: usize, ctx: &mut TraversalContext) {
+        self.html.source_base += offset;
         let org = Org::parse(text);
         match org.first_node::<Paragraph>() {
             Some(paragraph) => {
@@ -678,8 +764,13 @@ impl Render {
                     self.element(child, ctx);
                 }
             }
-            None => self.html.push_str(page::escape(text)),
+            None => {
+                let start = self.html.len();
+                self.html.push_str(page::escape(text));
+                self.html.record(start, 0, text.len());
+            }
         }
+        self.html.source_base -= offset;
     }
 
     /// A figure: its image in a `<figure>` with the caption and the name as its
@@ -713,9 +804,9 @@ impl Render {
         image.push('>');
         self.html.push_str(image);
 
-        if let Some(caption) = &figure.caption {
+        if let Some((caption, offset)) = &figure.caption {
             self.html.push_str("<figcaption>");
-            self.inline_org(caption, ctx);
+            self.inline_org(caption, *offset, ctx);
             self.html.push_str("</figcaption>");
         }
         self.html.push_str(if wrapped { "</figure>" } else { "</p>" });
@@ -753,9 +844,9 @@ impl Traverser for Render {
 
             Event::Enter(Container::OrgTable(table)) => {
                 self.html.enter_table(&table);
-                if let Some(caption) = table.caption().and_then(|k| k.value()) {
+                if let Some((caption, offset)) = table.caption().and_then(|k| keyword_text(&k)) {
                     self.html.push_str("<caption>");
-                    self.inline_org(caption.trim(), ctx);
+                    self.inline_org(&caption, offset, ctx);
                     self.html.push_str("</caption>");
                 }
             }
@@ -1387,5 +1478,29 @@ mod unclosed_block_tests {
         let out = render_body("#+begin_src c\nint a;\n#+end_src\n\nAfter.\n");
         assert!(out.contains("int a;"), "{out}");
         assert!(out.contains("<p>After."), "{out}");
+    }
+}
+
+#[cfg(test)]
+mod provenance_tests {
+    use super::*;
+
+    #[test]
+    fn each_run_names_the_source_of_its_text() {
+        let source = "* Café\n\nIt is *very* fine & done.\n\n[[file:a.png]] after.\n";
+        let assets = |path: &str| (path == "a.png").then(|| "/files/a-much-longer-address.png".to_owned());
+        let (html, runs) = render_with_provenance(source, "T", &assets);
+        assert_eq!(html, render_with(source, "T", &assets));
+        assert!(!runs.is_empty());
+        let mut found = Vec::new();
+        for [start, end, from, to] in runs {
+            let text = &source[from as usize..to as usize];
+            assert_eq!(&html[start as usize..end as usize], crate::page::escape(text));
+            found.push(text);
+        }
+        // The last one stands after an image whose address the host replaced.
+        for text in ["Café", "very", " after.\n"] {
+            assert!(found.contains(&text), "{text}: {found:?}");
+        }
     }
 }

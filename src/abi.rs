@@ -1,9 +1,9 @@
-//! The sixteen exports a host calls, and nothing else.
+//! Renderer exports, optional text provenance and the Lezer tree.
 //!
 //! Each one wraps the shared implementation in `wasm_helpers::abi`.
 //! They are written out rather than generated because a `#[no_mangle]` export
 //! has to be compiled into the `cdylib` that ships and cannot be inherited from
-//! a dependency -- and because sixteen signatures you can read beat a macro
+//! a dependency -- and because signatures you can read beat a macro
 //! that writes them and reports its errors somewhere else.
 //!
 //! `set_today` is accepted and, for now, unused: Org has dates, but nothing
@@ -197,4 +197,38 @@ pub extern "C" fn lezer_names_len() -> usize {
 #[no_mangle]
 pub extern "C" fn lezer_names_ptr() -> *const u8 {
     NAMES.with(|n| n.borrow().as_ptr())
+}
+
+thread_local! {
+    static RUNS: std::cell::RefCell<Vec<[u32; 4]>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Same result as compile. Read the sidecar before the next mapped call.
+///
+/// # Safety
+/// The pointers and lengths must describe UTF-8 written into this module.
+#[no_mangle]
+pub unsafe extern "C" fn compile_with_provenance(
+    source: *const u8,
+    source_len: usize,
+    title: *const u8,
+    title_len: usize,
+) -> usize {
+    let source = abi::text_at(source, source_len);
+    let title = abi::text_at(title, title_len);
+    RUNS.with(|runs| runs.take());
+    let (html, runs) = crate::render::render_with_provenance(source, title, &|path| abi::asset_url(path));
+    RUNS.with(|slot| *slot.borrow_mut() = runs);
+    abi::answer_compiled(Compiled::page(html))
+}
+
+/// Number of u32 words, four per emission. See render_with_provenance.
+#[no_mangle]
+pub extern "C" fn provenance_len() -> usize {
+    RUNS.with(|runs| runs.borrow().len() * 4)
+}
+
+#[no_mangle]
+pub extern "C" fn provenance_ptr() -> *const u32 {
+    RUNS.with(|runs| runs.borrow().as_ptr().cast())
 }
