@@ -54,7 +54,9 @@ make compress   # dist/org.wasm.br and .gz
   lossless syntax tree.
 - `src/export`: the plain HTML and Markdown exporters and the tree traverser.
 - `src/render.rs`: the LibrePaper page renderer built on the exporter.
-- `src/abi.rs`: the WebAssembly exports a host calls.
+- `src/abi.rs`: the WebAssembly exports a host calls. `compile_with_provenance`
+  answers the page `compile` gives; `provenance_ptr` and `provenance_len` then
+  give the source range of each piece of its text, for editing through the page.
 
 ## Credits
 
